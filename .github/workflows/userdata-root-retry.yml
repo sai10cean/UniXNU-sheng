@@ -1,0 +1,146 @@
+name: userdata-root (auto-retry on runner capacity)
+
+# Wraps .github/workflows/userdata-root.yml and retries automatically when
+# GitHub cancels a queued macOS job before it starts (no hosted runner acquired).
+# Once a runner is acquired, this wrapper exits and the slice build continues.
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Branch or tag of this fork (default: main)"
+        type: string
+        default: "main"
+      os_profile:
+        description: "OS profile: macos-27 (default) or ipados-27 / full profile directory name"
+        type: string
+        default: "macos-27"
+      data_size_gib:
+        description: "Data partition size in GiB for 6S Pro 12+512G"
+        type: string
+        default: "210"
+      chunk_mib:
+        description: "Slice size in MiB (must stay below the 2 GiB Release asset limit)"
+        type: choice
+        options: ["64", "128", "256", "512", "1024"]
+        default: "128"
+      release_tag:
+        description: "Release tag that holds the slices"
+        type: string
+        default: "userdata-root-macos-16k"
+
+permissions:
+  actions: write
+  contents: read
+  checks: read
+
+concurrency:
+  group: userdata-root-retry-${{ inputs.release_tag }}
+  cancel-in-progress: true
+
+jobs:
+  dispatch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPO: ${{ github.repository }}
+      WORKFLOW_ID: "474289175"
+      MAX_ATTEMPTS: "14"
+      WAIT_SECONDS: "1080"
+      INPUT_REF: ${{ inputs.ref }}
+      INPUT_OS_PROFILE: ${{ inputs.os_profile }}
+      INPUT_DATA_SIZE_GIB: ${{ inputs.data_size_gib }}
+      INPUT_CHUNK_MIB: ${{ inputs.chunk_mib }}
+      INPUT_RELEASE_TAG: ${{ inputs.release_tag }}
+    steps:
+      - name: dispatch userdata-root with automatic runner-capacity retry
+        run: |
+          python3 - <<'PY'
+          import json, os, subprocess, sys, time
+          from datetime import datetime, timezone
+
+          def api(method, path, body=None):
+              cmd = ['gh', 'api', '-X', method, path]
+              if body is not None:
+                  cmd += ['--input', '-']
+              p = subprocess.run(cmd, input=None if body is None else json.dumps(body),
+                                 text=True, capture_output=True)
+              if p.returncode != 0:
+                  print(f'gh api {method} {path} failed: {p.stderr.strip()}', flush=True)
+                  return None
+              return json.loads(p.stdout) if p.stdout.strip() else {}
+
+          repo = os.environ['REPO']
+          wf = os.environ['WORKFLOW_ID']
+          inputs = {
+              'ref': os.environ['INPUT_REF'],
+              'os_profile': os.environ['INPUT_OS_PROFILE'],
+              'data_size_gib': os.environ['INPUT_DATA_SIZE_GIB'],
+              'chunk_mib': os.environ['INPUT_CHUNK_MIB'],
+              'release_tag': os.environ['INPUT_RELEASE_TAG'],
+          }
+          max_attempts = int(os.environ['MAX_ATTEMPTS'])
+          wait_seconds = int(os.environ['WAIT_SECONDS'])
+
+          for attempt in range(1, max_attempts + 1):
+              started = datetime.now(timezone.utc).replace(microsecond=0)
+              print(f'=== attempt {attempt}/{max_attempts}: dispatch userdata-root on {inputs["ref"]} ===', flush=True)
+              r = api('POST', f'repos/{repo}/actions/workflows/{wf}/dispatches',
+                      {'ref': inputs['ref'], 'inputs': inputs})
+              if r is None:
+                  time.sleep(60)
+                  continue
+
+              run_id = None
+              for _ in range(20):
+                  runs = api('GET', f'repos/{repo}/actions/workflows/{wf}/runs?per_page=5')
+                  if runs and 'workflow_runs' in runs:
+                      for run in runs['workflow_runs']:
+                          created = datetime.strptime(run['created_at'], '%Y-%m-%dT%H:%M:%SZ').replace(tzinfo=timezone.utc)
+                          if created >= started:
+                              run_id = run['id']
+                              break
+                  if run_id:
+                      break
+                  time.sleep(3)
+              if not run_id:
+                  print('Could not locate the dispatched run; retrying', flush=True)
+                  time.sleep(60)
+                  continue
+              print(f'Run: https://github.com/{repo}/actions/runs/{run_id}', flush=True)
+
+              deadline = time.time() + wait_seconds
+              while time.time() < deadline:
+                  time.sleep(30)
+                  jobs = api('GET', f'repos/{repo}/actions/runs/{run_id}/jobs')
+                  if not jobs or not jobs.get('jobs'):
+                      continue
+                  job = jobs['jobs'][0]
+                  steps = job.get('steps') or []
+                  status = job.get('status')
+                  conclusion = job.get('conclusion')
+                  if steps:
+                      print(f'Runner acquired! Job {job["id"]} started with {len(steps)} steps.', flush=True)
+                      if status == 'completed':
+                          print(f'Build finished with conclusion: {conclusion}', flush=True)
+                          sys.exit(0 if conclusion == 'success' else 1)
+                      sys.exit(0)
+                  if status == 'completed' and conclusion == 'cancelled':
+                      check_url = job.get('check_run_url', '')
+                      check_id = check_url.rstrip('/').split('/')[-1]
+                      anns = api('GET', f'repos/{repo}/check-runs/{check_id}/annotations') or []
+                      notes = ' | '.join(a.get('message', '') for a in anns)
+                      print(f'Job cancelled before starting (no runner): {notes}', flush=True)
+                      if 'not acquired' in notes.lower():
+                          break
+                      sys.exit(1)
+              else:
+                  print('Timed out waiting for runner acquisition; trying a fresh dispatch', flush=True)
+                  api('POST', f'repos/{repo}/actions/runs/{run_id}/cancel')
+
+              if attempt < max_attempts:
+                  time.sleep(45)
+          print('All attempts exhausted: GitHub macOS hosted runner capacity unavailable.', flush=True)
+          sys.exit(1)
+          PY
