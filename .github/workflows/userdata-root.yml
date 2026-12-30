@@ -51,6 +51,9 @@ on:
       release_tag:
         type: string
         default: "userdata-root-macos-16k"
+      runner_label:
+        type: string
+        default: "macos-26"
 
 permissions:
   contents: write
