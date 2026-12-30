@@ -84,7 +84,6 @@ jobs:
               'data_size_gib': os.environ['INPUT_DATA_SIZE_GIB'],
               'chunk_mib': os.environ['INPUT_CHUNK_MIB'],
               'release_tag': os.environ['INPUT_RELEASE_TAG'],
-              'runner_label': label,
           }
           labels = ['macos-26', 'macos-15', 'macos-15-intel']
           preferred = os.environ.get('INPUT_RUNNER_LABEL', 'auto')
