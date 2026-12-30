@@ -1,0 +1,130 @@
+name: userdata-root (6S Pro 210 GiB, sliced Release)
+
+# Builds the SHNGROOT userdata-root.img for Xiaomi Pad 6S Pro (12+512G with
+# 210 GiB allocated to macOS) and uploads fixed-size slices to a GitHub Release.
+# The assembled image is ~15 GiB: too large for the ~14 GB free disk on a
+# GitHub-hosted macOS runner and beyond the free Actions artifact quota, so the
+# image is never written to disk as a whole. See .github/scripts/build-userdata-root.py.
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Branch or tag of this fork (default: main)"
+        type: string
+        default: "main"
+      os_profile:
+        description: "OS profile: macos-27 (default) or ipados-27 / full profile directory name"
+        type: string
+        default: "macos-27"
+      data_size_gib:
+        description: "Data partition size in GiB for 6S Pro 12+512G (recorded in metadata; also use init_data=true data_size_gib=210 in package)"
+        type: string
+        default: "210"
+      chunk_mib:
+        description: "Slice size in MiB (must stay below the 2 GiB Release asset limit)"
+        type: choice
+        options: ["64", "128", "256", "512", "1024"]
+        default: "128"
+      release_tag:
+        description: "Release tag that holds the slices (created if missing; re-run overwrites assets)"
+        type: string
+        default: "userdata-root-macos-16k"
+  workflow_call:
+    inputs:
+      ref:
+        type: string
+        default: "main"
+      os_profile:
+        type: string
+        default: "macos-27"
+      data_size_gib:
+        type: string
+        default: "210"
+      chunk_mib:
+        type: string
+        default: "128"
+      release_tag:
+        type: string
+        default: "userdata-root-macos-16k"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: userdata-root-${{ inputs.release_tag }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: macos-26
+    timeout-minutes: 360
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      RELEASE_TAG: ${{ inputs.release_tag }}
+      OS_PROFILE: ${{ inputs.os_profile }}
+      CHUNK_MIB: ${{ inputs.chunk_mib }}
+      DATA_SIZE_GIB: ${{ inputs.data_size_gib }}
+    steps:
+      - name: Check out fork
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || github.ref }}
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Resolve pinned UniXNU commit
+        id: pins
+        run: |
+          COMMIT=$(python3 -c 'import tomllib; print(tomllib.load(open("configs/companion-pins.toml", "rb"))["companion"]["unixnu"]["commit"])')
+          echo "commit=$COMMIT" >> "$GITHUB_OUTPUT"
+          echo "pinned UniXNU commit: $COMMIT"
+
+      - name: Check out pinned UniXNU
+        uses: actions/checkout@v4
+        with:
+          repository: UniXNU/UniXNU
+          ref: ${{ steps.pins.outputs.commit }}
+          path: unixnu
+          fetch-depth: 1
+
+      - name: Install ipsw and python-aea
+        run: |
+          brew install blacktop/tap/ipsw
+          python3 -m pip install --disable-pip-version-check python-aea pyliblzfse cryptography
+          ipsw version
+          gh --version
+
+      - name: Ensure release exists
+        run: |
+          if ! gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release create "$RELEASE_TAG" \
+              --title "$RELEASE_TAG" \
+              --notes "Sliced userdata-root.img for Xiaomi Pad 6S Pro (12+512G, 210 GiB macOS Data). Reassemble with: cat userdata-root.img.part.* > userdata-root.img" \
+              --prerelease
+          fi
+
+      - name: Build and upload userdata-root.img slices
+        run: |
+          df -h "$RUNNER_TEMP" /
+          python3 .github/scripts/build-userdata-root.py \
+            --repo "$GITHUB_WORKSPACE" \
+            --unixnu "$GITHUB_WORKSPACE/unixnu" \
+            --os-profile "$OS_PROFILE" \
+            --tag "$RELEASE_TAG" \
+            --chunk-mib "$CHUNK_MIB" \
+            --data-size-gib "$DATA_SIZE_GIB" \
+            --work-dir "$RUNNER_TEMP/userdata-root-work"
+
+      - name: Release summary
+        run: |
+          {
+            echo "### userdata-root.img slices"
+            echo "Release: https://github.com/$GH_REPO/releases/tag/$RELEASE_TAG"
+            echo "OS profile: \`$OS_PROFILE\` | Data size: \`$DATA_SIZE_GIB\` GiB | Slice: \`$CHUNK_MIB\` MiB"
+            echo 'Reassemble: `cat userdata-root.img.part.* > userdata-root.img`'
+          } >> "$GITHUB_STEP_SUMMARY"
