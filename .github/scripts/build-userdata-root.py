@@ -247,8 +247,12 @@ def decrypt_aea_to_disk(zf, member, path, key):
     import aea
     src = zf.open(member['name'])
     with path.open('wb') as out:
-        retry(lambda: aea.decode_stream(src, out, symmetric_key=key),
-              attempts=2, delay=2, label=f'decode {member["name"]}')
+        def decode_once():
+            src.seek(0)
+            out.seek(0)
+            out.truncate()
+            aea.decode_stream(src, out, symmetric_key=key)
+        retry(decode_once, attempts=2, delay=2, label=f'decode {member["name"]}')
         out.flush()
         os.fsync(out.fileno())
 
@@ -383,6 +387,9 @@ class ChunkUploader:
 
     def finish(self, total, manifest):
         self.write(total, b'')
+        # Finalize the trailing slice (chunk 0 is held back for the manifest).
+        if self.current is not None and self.current[0] != 0:
+            self._finish_chunk(upload=True)
         path0 = self._chunk_path(0)
         with path0.open('r+b') as fh:
             fh.seek(0)
