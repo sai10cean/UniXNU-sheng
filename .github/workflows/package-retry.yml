@@ -1,0 +1,182 @@
+name: package (auto-retry on runner capacity)
+
+# Wraps .github/workflows/package.yml and retries automatically when GitHub
+# cancels a queued macOS job before it starts ("The job was not acquired by
+# Runner of type hosted even after multiple attempts"). Once a runner is
+# acquired, this wrapper exits and the package build continues on its own.
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Branch or tag to build (latest Release Tag or main)"
+        type: string
+        default: "main"
+      os:
+        description: "OS profile of the images"
+        type: choice
+        options: ["macos", "27", "26", "17"]
+        default: "macos"
+      page_size:
+        description: "CPU page size (16k/4k hybrid default for macos/27; 4k optional or required for 26/17)"
+        type: choice
+        options: ["16k", "4k"]
+        default: "16k"
+      ram:
+        description: "UEFI RAM memory-map target (all builds boot-8gb.img, boot-12gb.img and boot-16gb.img)"
+        type: choice
+        options: ["all", "8gb", "12gb", "16gb"]
+        default: "all"
+      unixnu_ref:
+        description: "UniXNU core ref (empty: pinned configs/companion-pins.toml commit)"
+        type: string
+        default: ""
+      nativemetal_ref:
+        description: "NativeMetal ref (empty: pinned configs/companion-pins.toml commit)"
+        type: string
+        default: ""
+      init_data:
+        description: "Create a NEW installation seed if no saved seed exists (macos / iPadOS 27)"
+        type: boolean
+        default: true
+      data_size_gib:
+        description: "Optional Data partition size in GiB (empty: board.toml default)"
+        type: string
+        default: ""
+      unique_chip_id:
+        description: "Optional 8-hex-digit platform seed"
+        type: string
+        default: ""
+      data_seed_url:
+        description: "Optional original data.dbr URL for an existing installation"
+        type: string
+        default: ""
+      data_seed_sha256:
+        description: "Required SHA-256 when data_seed_url is supplied"
+        type: string
+        default: ""
+
+permissions:
+  actions: write
+  contents: read
+  checks: read
+
+concurrency:
+  group: package-retry-${{ inputs.ref }}-${{ inputs.os }}-${{ inputs.page_size }}
+  cancel-in-progress: true
+
+jobs:
+  dispatch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPO: ${{ github.repository }}
+      WORKFLOW_ID: "470394938"
+      MAX_ATTEMPTS: "14"
+      WAIT_SECONDS: "1080"
+      INPUT_REF: ${{ inputs.ref }}
+      INPUT_OS: ${{ inputs.os }}
+      INPUT_PAGE_SIZE: ${{ inputs.page_size }}
+      INPUT_RAM: ${{ inputs.ram }}
+      INPUT_UNIXNU_REF: ${{ inputs.unixnu_ref }}
+      INPUT_NATIVEMETAL_REF: ${{ inputs.nativemetal_ref }}
+      INPUT_INIT_DATA: ${{ inputs.init_data }}
+      INPUT_DATA_SIZE_GIB: ${{ inputs.data_size_gib }}
+      INPUT_UNIQUE_CHIP_ID: ${{ inputs.unique_chip_id }}
+      INPUT_DATA_SEED_URL: ${{ inputs.data_seed_url }}
+      INPUT_DATA_SEED_SHA256: ${{ inputs.data_seed_sha256 }}
+    steps:
+      - name: dispatch package with automatic runner-capacity retry
+        run: |
+          python3 - <<'PY'
+          import json, os, subprocess, sys, time
+          from datetime import datetime, timezone
+
+          def api(method, path, body=None):
+              cmd = ['gh', 'api', '-X', method, path]
+              if body is not None:
+                  cmd += ['--input', '-']
+              p = subprocess.run(cmd, input=None if body is None else json.dumps(body),
+                                 text=True, capture_output=True)
+              if p.returncode != 0:
+                  print(f'gh api {method} {path} failed: {p.stderr.strip()}', flush=True)
+                  return None
+              return json.loads(p.stdout) if p.stdout.strip() else {}
+
+          repo = os.environ['REPO']
+          wf = os.environ['WORKFLOW_ID']
+          fields = {
+              'os': 'INPUT_OS', 'page_size': 'INPUT_PAGE_SIZE', 'ram': 'INPUT_RAM',
+              'unixnu_ref': 'INPUT_UNIXNU_REF', 'nativemetal_ref': 'INPUT_NATIVEMETAL_REF',
+              'init_data': 'INPUT_INIT_DATA', 'data_size_gib': 'INPUT_DATA_SIZE_GIB',
+              'unique_chip_id': 'INPUT_UNIQUE_CHIP_ID', 'data_seed_url': 'INPUT_DATA_SEED_URL',
+              'data_seed_sha256': 'INPUT_DATA_SEED_SHA256',
+          }
+          inputs = {k: os.environ[v] for k, v in fields.items()}
+          inputs['init_data'] = 'true' if str(inputs['init_data']).lower() == 'true' else 'false'
+          ref = os.environ['INPUT_REF']
+          max_attempts = int(os.environ['MAX_ATTEMPTS'])
+          wait_seconds = int(os.environ['WAIT_SECONDS'])
+
+          for attempt in range(1, max_attempts + 1):
+              started = datetime.now(timezone.utc).replace(microsecond=0)
+              print(f'=== attempt {attempt}/{max_attempts}: dispatch package on {ref} ===', flush=True)
+              r = api('POST', f'repos/{repo}/actions/workflows/{wf}/dispatches',
+                      {'ref': ref, 'inputs': inputs})
+              if r is None:
+                  time.sleep(60)
+                  continue
+
+              run_id = None
+              for _ in range(20):
+                  runs = api('GET', f'repos/{repo}/actions/workflows/{wf}/runs?per_page=5')
+                  if runs and 'workflow_runs' in runs:
+                      for run in runs['workflow_runs']:
+                          created = datetime.strptime(run['created_at'], '%Y-%m-%dT%H:%M:%SZ').replace(tzinfo=timezone.utc)
+                          if created >= started:
+                              run_id = run['id']
+                              break
+                  if run_id:
+                      break
+                  time.sleep(3)
+              if not run_id:
+                  print('Could not locate the dispatched run; retrying', flush=True)
+                  time.sleep(60)
+                  continue
+              print(f'Run: https://github.com/{repo}/actions/runs/{run_id}', flush=True)
+
+              deadline = time.time() + wait_seconds
+              while time.time() < deadline:
+                  time.sleep(30)
+                  jobs = api('GET', f'repos/{repo}/actions/runs/{run_id}/jobs')
+                  if not jobs or not jobs.get('jobs'):
+                      continue
+                  job = jobs['jobs'][0]
+                  steps = job.get('steps') or []
+                  status = job.get('status')
+                  conclusion = job.get('conclusion')
+                  if steps:
+                      print(f'Runner acquired! Job {job["id"]} started with {len(steps)} steps.', flush=True)
+                      if status == 'completed':
+                          print(f'Build finished with conclusion: {conclusion}', flush=True)
+                          sys.exit(0 if conclusion == 'success' else 1)
+                      sys.exit(0)
+                  if status == 'completed' and conclusion == 'cancelled':
+                      check_url = job.get('check_run_url', '')
+                      check_id = check_url.rstrip('/').split('/')[-1]
+                      anns = api('GET', f'repos/{repo}/check-runs/{check_id}/annotations') or []
+                      notes = ' | '.join(a.get('message', '') for a in anns)
+                      print(f'Job cancelled before starting (no runner): {notes}', flush=True)
+                      if 'not acquired' in notes.lower():
+                          break
+                      sys.exit(1)
+              else:
+                  print('Timed out waiting for runner acquisition; trying a fresh dispatch', flush=True)
+                  api('POST', f'repos/{repo}/actions/runs/{run_id}/cancel')
+
+              if attempt < max_attempts:
+                  time.sleep(45)
+          print('All attempts exhausted: GitHub macOS hosted runner capacity unavailable.', flush=True)
+          sys.exit(1)
+          PY
